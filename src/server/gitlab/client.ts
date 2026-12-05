@@ -175,6 +175,12 @@ export class GitLabClient {
       throw e;
     }
   }
+  /** Busca de grupos (qualquer nível) em que o usuário tem ao menos `minAccessLevel`. Só a primeira página (20). */
+  async searchGroups(q: string, minAccessLevel: number): Promise<GitLabGroup[]> {
+    const params = new URLSearchParams({ search: q, per_page: '20', min_access_level: String(minAccessLevel), order_by: 'path' });
+    const { json } = await this.request('GET', `/groups?${params}`, { retry: true });
+    return this.parse(json, groupSchema.array());
+  }
   listSubgroups(groupId: number): Promise<GitLabGroup[]> {
     return this.listAll(`/groups/${groupId}/subgroups`, groupSchema);
   }

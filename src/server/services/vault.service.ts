@@ -5,6 +5,8 @@ import {
   classifyVault,
   parseVaultPath,
   pidVarName,
+  revokeIdsOf,
+  targetKey,
   tokenVarName,
   validateVaultConfig,
   VAULT_DEFAULTS,
@@ -27,6 +29,7 @@ import { withGitLab, type Ctx } from './gitlab-token.service';
 export const MAX_VAULT_ITEMS_PER_EXECUTION = 50;
 const SCAN_MAX_AGE_MS = 6 * 3_600_000;
 const CONFIG_KEY = 'vault.config';
+const TARGETS_KEY = 'vault.targets';
 
 // ── configuração (app_setting) ──────────────────────────────────────────────────────────────────────────────────
 export async function getVaultConfig(): Promise<VaultConfig> {
@@ -71,16 +74,48 @@ const toVaultToken = (t: GitLabAccessToken): VaultToken => ({
   lastUsedAt: t.last_used_at ?? null,
 });
 
+// ── grupo de destino ────────────────────────────────────────────────────────────────────────────────────────────
+/** Indicação manual do grupo de destino, por aplicação (vale para todos os ambientes). Fica em `app_setting`. */
+export interface VaultTarget {
+  groupId: number;
+  fullPath: string;
+  setBy: string;
+  setAt: string;
+}
+export type VaultTargets = Record<string, VaultTarget>;
+
+export async function getVaultTargets(): Promise<VaultTargets> {
+  const row = await prisma.appSetting.findUnique({ where: { key: TARGETS_KEY } });
+  return (row?.value ?? {}) as unknown as VaultTargets;
+}
+
+type ResolvedTarget = { group: GitLabGroup; source: 'AUTO' | 'MANUAL' } | null;
+/** Cache de destinos por aplicação durante uma varredura/execução + as indicações manuais vigentes. */
+export interface TargetResolver {
+  cache: Map<string, ResolvedTarget>;
+  manual: VaultTargets;
+}
+export const targetResolver = (manual: VaultTargets = {}): TargetResolver => ({ cache: new Map(), manual });
+
 /**
- * Grupo RAIZ com o mesmo nome do projeto, por caminho exato. Qualquer outra coisa (inexistente, ou um id numérico que
- * resolveu para outro grupo) → null: nunca adivinha.
+ * 1) Indicação manual, se houver (o grupo é relido: se sumiu, o cofre volta a ficar sem destino).
+ * 2) Grupo RAIZ com o mesmo nome do projeto, por caminho exato. Qualquer outra coisa (inexistente, ou um id numérico que
+ *    resolveu para outro grupo) → null: nunca adivinha.
  */
-async function findTargetGroup(c: GitLabClient, app: string, cache: Map<string, GitLabGroup | null>): Promise<GitLabGroup | null> {
-  if (cache.has(app)) return cache.get(app)!;
-  const g = await c.findGroup(app);
-  const exact = g && g.parent_id == null && g.full_path.toLowerCase() === app.toLowerCase() ? g : null;
-  cache.set(app, exact);
-  return exact;
+async function findTargetGroup(c: GitLabClient, app: string, r: TargetResolver): Promise<ResolvedTarget> {
+  const k = targetKey(app);
+  if (r.cache.has(k)) return r.cache.get(k)!;
+  let out: ResolvedTarget = null;
+  const manual = r.manual[k];
+  if (manual) {
+    const g = await c.findGroup(manual.groupId);
+    out = g && g.id === manual.groupId ? { group: g, source: 'MANUAL' } : null;
+  } else {
+    const g = await c.findGroup(app);
+    out = g && g.parent_id == null && g.full_path.toLowerCase() === k ? { group: g, source: 'AUTO' } : null;
+  }
+  r.cache.set(k, out);
+  return out;
 }
 
 /** O valor de DEVOPS_* ainda é um token válido DESTE cofre? (usa o próprio valor; nada é guardado) */
@@ -97,14 +132,15 @@ export async function inspectProject(
   c: GitLabClient,
   project: Pick<GitLabProject, 'id' | 'path_with_namespace'>,
   config: VaultConfig,
-  groups: Map<string, GitLabGroup | null>,
+  targets: TargetResolver,
   now = new Date(),
   force = false,
 ): Promise<VaultItem | null> {
   const parsed = parseVaultPath(project.path_with_namespace, config.rootGroup);
   if (!parsed) return null;
   const tokens = (await c.listProjectAccessTokens(project.id)).filter((t) => t.active && !t.revoked).map(toVaultToken);
-  const group = await findTargetGroup(c, parsed.app, groups);
+  const target = await findTargetGroup(c, parsed.app, targets);
+  const group = target?.group ?? null;
 
   let pid: VarCheck = 'MISSING';
   let devops: VarCheck = 'MISSING';
@@ -121,7 +157,7 @@ export async function inspectProject(
     }
     if ([pidVar, devopsVar].some((v) => v && v.environment_scope !== '*')) blockedReason = 'VAR_SCOPE';
   }
-  return classifyVault({
+  const item = classifyVault({
     now,
     config,
     projectId: project.id,
@@ -130,10 +166,12 @@ export async function inspectProject(
     app: parsed.app,
     tokens,
     targetGroup: group ? { id: group.id, fullPath: group.full_path } : null,
+    targetSource: target?.source,
     checks: { pid, devops },
     blockedReason,
     force,
   });
+  return { ...item, checkedAt: now.toISOString() };
 }
 
 // ── varredura (dry-run) ─────────────────────────────────────────────────────────────────────────────────────────
@@ -155,7 +193,7 @@ export async function startVaultScan(ctx: Ctx, opts: { force?: boolean } = {}): 
   return { scanId };
 }
 
-const STATE_ORDER = [
+export const STATE_ORDER = [
   'EXPIRED',
   'NO_TOKEN',
   'EXPIRING',
@@ -166,6 +204,22 @@ const STATE_ORDER = [
   'UNVERIFIED',
   'OK',
 ];
+
+const sortItems = (items: VaultItem[]) =>
+  items.sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state) || a.projectPath.localeCompare(b.projectPath));
+
+interface VaultSummary {
+  projects: number;
+  total: number;
+  actionable: number;
+  byState: Record<string, number>;
+  inaccessible: { projectPath: string; code: string }[];
+}
+function summarize(items: VaultItem[], projects: number, inaccessible: VaultSummary['inaccessible']): VaultSummary {
+  const byState: Record<string, number> = {};
+  for (const it of items) byState[it.state] = (byState[it.state] ?? 0) + 1;
+  return { projects, total: items.length, actionable: items.filter((i) => i.action).length, byState, inaccessible };
+}
 
 export async function runVaultScan(ctx: Ctx, scanId: string): Promise<void> {
   const scan = await prisma.adminScan.findUniqueOrThrow({ where: { id: scanId } });
@@ -179,7 +233,7 @@ export async function runVaultScan(ctx: Ctx, scanId: string): Promise<void> {
       const projects: GitLabProject[] = [];
       for (const envGroup of await c.listSubgroups(root.id)) projects.push(...(await c.listGroupProjects(envGroup.id)));
 
-      const groups = new Map<string, GitLabGroup | null>();
+      const groups = targetResolver(await getVaultTargets());
       const items: VaultItem[] = [];
       const inaccessible: { projectPath: string; code: string }[] = [];
       let done = 0;
@@ -196,19 +250,11 @@ export async function runVaultScan(ctx: Ctx, scanId: string): Promise<void> {
         }
         await progress({ phase: 'vaults', done: ++done, total: projects.length });
       });
-      items.sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state) || a.projectPath.localeCompare(b.projectPath));
-      return { items, inaccessible, projects: projects.length };
+      return { items: sortItems(items), inaccessible, projects: projects.length };
     });
 
-    const byState: Record<string, number> = {};
-    for (const it of out.items) byState[it.state] = (byState[it.state] ?? 0) + 1;
-    const summary = {
-      projects: out.projects,
-      total: out.items.length,
-      actionable: out.items.filter((i) => i.action).length,
-      byState,
-      inaccessible: out.inaccessible,
-    };
+    const summary = summarize(out.items, out.projects, out.inaccessible);
+    const { byState } = summary;
     await prisma.adminScan.update({
       where: { id: scanId },
       data: {
@@ -253,6 +299,8 @@ export interface VaultResult {
   results: { key: string; projectPath: string; status: VaultItemStatus; code?: string }[];
 }
 
+const sameIds = (a: number[], b: number[]) => a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i]);
+
 /** Cofres em aplicação neste processo (a instância é única; a reavaliação cobre o resto). */
 const inFlight = new Set<number>();
 
@@ -278,7 +326,15 @@ async function applyItem(
 ): Promise<{ status: VaultItemStatus; code?: string }> {
   const plan = fresh.plan!;
   const group = fresh.targetGroup!;
-  const base = { projectId: item.projectId, projectPath: item.projectPath, group: group.fullPath, forced: Boolean(fresh.forced) };
+  const revokeIds = revokeIdsOf(plan);
+  const base = {
+    projectId: item.projectId,
+    projectPath: item.projectPath,
+    group: group.fullPath,
+    forced: Boolean(fresh.forced),
+    ...(fresh.action === 'REPLACE_ALL' && { replaceAll: true }),
+    ...(fresh.targetSource === 'MANUAL' && { manualTarget: true }),
+  };
   const pidVar = plan.vars.find((v) => v.key === pidVarName(item.env));
 
   // 1) PID_: não é segredo e é idempotente. Se falhar, nada mudou ainda.
@@ -354,26 +410,29 @@ async function applyItem(
     const self = await new GitLabClient(created.token).getCurrentToken();
     if (self.id !== created.id || (v?.value && v.value !== created.token)) throw new Error('mismatch');
   } catch {
-    await audit('VAULT_TOKEN_ROTATED', 'PARTIAL', 'VERIFY_FAILED', { ...base, newTokenId: created.id, oldTokenId: plan.revokeTokenId });
+    await audit('VAULT_TOKEN_ROTATED', 'PARTIAL', 'VERIFY_FAILED', { ...base, newTokenId: created.id, oldTokenIds: revokeIds });
     return { status: 'PARTIAL', code: 'VERIFY_FAILED' };
   }
 
-  // 5) só agora revoga o antigo
-  if (plan.revokeTokenId !== null) {
+  // 5) só agora revoga o(s) antigo(s). Um que falhe não impede os demais.
+  const notRevoked: { tokenId: number; error: string }[] = [];
+  for (const id of revokeIds) {
     try {
-      await c.revokeProjectAccessToken(item.projectId, plan.revokeTokenId);
+      await c.revokeProjectAccessToken(item.projectId, id);
     } catch (e) {
-      const code = e instanceof GitLabApiError ? e.code : 'INTERNAL';
-      await audit('VAULT_TOKEN_ROTATED', 'PARTIAL', 'OLD_NOT_REVOKED', {
-        ...base,
-        newTokenId: created.id,
-        oldTokenId: plan.revokeTokenId,
-        error: code,
-      });
-      return { status: 'PARTIAL', code: 'OLD_NOT_REVOKED' };
+      notRevoked.push({ tokenId: id, error: e instanceof GitLabApiError ? e.code : 'INTERNAL' });
     }
   }
-  await audit('VAULT_TOKEN_ROTATED', 'SUCCESS', null, { ...base, newTokenId: created.id, oldTokenId: plan.revokeTokenId });
+  if (notRevoked.length > 0) {
+    await audit('VAULT_TOKEN_ROTATED', 'PARTIAL', 'OLD_NOT_REVOKED', {
+      ...base,
+      newTokenId: created.id,
+      oldTokenIds: revokeIds,
+      notRevoked,
+    });
+    return { status: 'PARTIAL', code: 'OLD_NOT_REVOKED' };
+  }
+  await audit('VAULT_TOKEN_ROTATED', 'SUCCESS', null, { ...base, newTokenId: created.id, oldTokenIds: revokeIds });
   return { status: 'DONE' };
 }
 
@@ -385,7 +444,6 @@ export async function executeVault(ctx: Ctx, i: { scanId: string; keys: string[]
   const scan = await getScan(i.scanId, ctx.actor.id, 'VAULT');
   if (!scan) throw new ActionError('SCAN_NOT_FOUND');
   if (scan.status !== 'DONE') throw new ActionError('SCAN_NOT_READY');
-  if (Date.now() - (scan.finishedAt ?? scan.createdAt).getTime() > SCAN_MAX_AGE_MS) throw new ActionError('SCAN_STALE');
 
   const keys = [...new Set(i.keys)];
   if (keys.length === 0) throw new ActionError('ITEMS_NOT_IN_SCAN');
@@ -393,12 +451,15 @@ export async function executeVault(ctx: Ctx, i: { scanId: string; keys: string[]
   const byKey = new Map((scan.items as unknown as VaultItem[]).map((it) => [it.key, it]));
   const items = keys.map((k) => byKey.get(k));
   if (items.some((it) => !it || !it.action || it.blockedReason)) throw new ActionError('ITEMS_NOT_IN_SCAN');
+  // A idade conta por item: um cofre renovado agora há pouco pode ser aplicado mesmo numa varredura antiga.
+  const scanAt = (scan.finishedAt ?? scan.createdAt).getTime();
+  if (items.some((it) => Date.now() - (Date.parse(it!.checkedAt ?? '') || scanAt) > SCAN_MAX_AGE_MS)) throw new ActionError('SCAN_STALE');
   const { force, ...config } = scan.params as unknown as VaultConfig & { force?: boolean };
 
   const results: VaultResult['results'] = [];
   try {
     await withGitLab(ctx, 'VAULT_TOKENS', async (c) => {
-      const groups = new Map<string, GitLabGroup | null>();
+      const groups = targetResolver(await getVaultTargets());
       for (const it of items as VaultItem[]) {
         const push = (status: VaultItemStatus, code?: string) =>
           void results.push({ key: it.key, projectPath: it.projectPath, status, code });
@@ -416,7 +477,13 @@ export async function executeVault(ctx: Ctx, i: { scanId: string; keys: string[]
             new Date(),
             force,
           );
-          if (!fresh?.action || fresh.blockedReason || fresh.action !== it.action || fresh.plan?.revokeTokenId !== it.plan?.revokeTokenId) {
+          if (
+            !fresh?.action ||
+            fresh.blockedReason ||
+            fresh.action !== it.action ||
+            fresh.targetGroup?.id !== it.targetGroup?.id ||
+            !sameIds(revokeIdsOf(fresh.plan), revokeIdsOf(it.plan))
+          ) {
             push('SKIPPED', 'CHANGED');
             continue;
           }
@@ -446,6 +513,11 @@ export async function executeVault(ctx: Ctx, i: { scanId: string; keys: string[]
           inFlight.delete(it.projectId);
         }
       }
+      // Guarda na varredura o estado de depois da execução: quem voltar à tela já vê a lista atualizada.
+      const touched = results.filter((r) => r.status !== 'SKIPPED' || r.code === 'CHANGED').map((r) => r.key);
+      await refreshItemsWith(c, scan.id, touched, { keepForce: false }).catch((e) =>
+        logger.warn({ scanId: scan.id, err: e instanceof Error ? e.message : 'unknown' }, 'cofre: falha ao atualizar a varredura'),
+      );
     });
   } finally {
     const n = (s: VaultItemStatus) => results.filter((r) => r.status === s).length;
@@ -467,4 +539,163 @@ export async function executeVault(ctx: Ctx, i: { scanId: string; keys: string[]
   }
   const n = (s: VaultItemStatus) => results.filter((r) => r.status === s).length;
   return { done: n('DONE'), partial: n('PARTIAL'), skipped: n('SKIPPED'), failed: n('FAILED'), results };
+}
+
+// ── renovação de itens (reinspeciona sem refazer a varredura inteira) ───────────────────────────────────────────────
+/**
+ * Reinspeciona os cofres indicados e grava o resultado na varredura (com `checkedAt`). O item que deixou de ser cofre
+ * (projeto movido) sai da lista; o que ficou inacessível vai para `inaccessible`. Bloqueia a linha da varredura durante a
+ * gravação para que duas renovações simultâneas não se sobrescrevam.
+ */
+async function refreshItemsWith(
+  c: GitLabClient,
+  scanId: string,
+  keys: string[],
+  opts: { keepForce?: boolean } = { keepForce: true },
+): Promise<VaultItem[]> {
+  if (keys.length === 0) return [];
+  const scan = await prisma.adminScan.findUniqueOrThrow({ where: { id: scanId } });
+  const { force: scanForce, ...config } = scan.params as unknown as VaultConfig & { force?: boolean };
+  const byKey = new Map(((scan.items ?? []) as unknown as VaultItem[]).map((it) => [it.key, it]));
+  const targets = targetResolver(await getVaultTargets());
+  // Depois de aplicar, a renovação forçada já cumpriu seu papel: o cofre volta a mostrar o estado real.
+  const force = Boolean(scanForce && opts.keepForce);
+  const fresh = new Map<string, VaultItem | null>();
+  const lost: VaultSummary['inaccessible'] = [];
+  for (const k of keys) {
+    const old = byKey.get(k);
+    if (!old) continue;
+    try {
+      fresh.set(k, await inspectProject(c, { id: old.projectId, path_with_namespace: old.projectPath }, config, targets, new Date(), force));
+    } catch (e) {
+      if (e instanceof GitLabApiError && ['GITLAB_FORBIDDEN', 'GITLAB_NOT_FOUND'].includes(e.code)) {
+        fresh.set(k, null);
+        lost.push({ projectPath: old.projectPath, code: e.code });
+      } else throw e;
+    }
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM admin_scan WHERE id = ${scanId}::uuid FOR UPDATE`;
+    const cur = await tx.adminScan.findUniqueOrThrow({ where: { id: scanId } });
+    const prev = (cur.summary ?? {}) as unknown as Partial<VaultSummary>;
+    const items: VaultItem[] = [];
+    for (const it of (cur.items ?? []) as unknown as VaultItem[]) {
+      if (!fresh.has(it.key)) items.push(it);
+      else if (fresh.get(it.key)) items.push(fresh.get(it.key)!);
+    }
+    const lostPaths = new Set(lost.map((l) => l.projectPath));
+    const freshPaths = new Set([...fresh.values()].filter(Boolean).map((i) => i!.projectPath));
+    const inaccessible = [...(prev.inaccessible ?? []).filter((p) => !lostPaths.has(p.projectPath) && !freshPaths.has(p.projectPath)), ...lost];
+    const summary = summarize(sortItems(items), prev.projects ?? items.length, inaccessible);
+    await tx.adminScan.update({
+      where: { id: scanId },
+      data: { items: items as unknown as Prisma.InputJsonArray, summary: summary as unknown as Prisma.InputJsonObject },
+    });
+    return [...fresh.values()].filter((i): i is VaultItem => i !== null);
+  });
+}
+
+async function ownDoneScan(ctx: Ctx, scanId: string) {
+  const scan = await getScan(scanId, ctx.actor.id, 'VAULT');
+  if (!scan) throw new ActionError('SCAN_NOT_FOUND');
+  if (scan.status !== 'DONE') throw new ActionError('SCAN_NOT_READY');
+  return scan;
+}
+
+/** Renova (somente leitura no GitLab) os itens escolhidos de uma varredura do próprio operador. */
+export async function refreshVaultItems(ctx: Ctx, i: { scanId: string; keys: string[] }): Promise<{ refreshed: number }> {
+  const scan = await ownDoneScan(ctx, i.scanId);
+  const known = new Set(((scan.items ?? []) as unknown as VaultItem[]).map((it) => it.key));
+  const keys = [...new Set(i.keys)];
+  if (keys.length === 0 || keys.some((k) => !known.has(k))) throw new ActionError('ITEMS_NOT_IN_SCAN');
+  if (keys.length > MAX_VAULT_ITEMS_PER_EXECUTION) throw new ActionError('TOO_MANY_ITEMS');
+  const out = await withGitLab(ctx, 'VAULT_TOKENS', (c) => refreshItemsWith(c, scan.id, keys));
+  await recordAuditSafe({
+    action: 'VAULT_REFRESHED',
+    result: 'SUCCESS',
+    actor: ctx.actor,
+    meta: ctx.meta,
+    metadata: { scanId: scan.id, keys },
+  });
+  return { refreshed: out.length };
+}
+
+// ── indicação manual do grupo de destino ────────────────────────────────────────────────────────────────────────
+/** Grupos em que o operador é Maintainer+ (papel exigido para gravar variáveis), buscando pelo nome/sigla. */
+export async function searchVaultTargets(ctx: Ctx, q: string): Promise<{ id: number; fullPath: string; name: string }[]> {
+  return withGitLab(ctx, 'VAULT_TOKENS', async (c) =>
+    (await c.searchGroups(q.trim(), 40)).map((g) => ({ id: g.id, fullPath: g.full_path, name: g.name })),
+  );
+}
+
+const appItemKeys = (scan: { items: unknown }, app: string) =>
+  ((scan.items ?? []) as unknown as VaultItem[]).filter((it) => targetKey(it.app) === targetKey(app)).map((it) => it.key);
+
+/**
+ * Grava o grupo de destino de uma aplicação (todos os ambientes) e renova na varredura os cofres dessa aplicação.
+ * O grupo é conferido no GitLab; a escolha é auditada e vale também para as próximas varreduras e a rotação automática.
+ */
+export async function setVaultTarget(
+  ctx: Ctx,
+  i: { scanId: string; app: string; groupId: number; reason?: string },
+): Promise<{ fullPath: string; refreshed: number }> {
+  const scan = await ownDoneScan(ctx, i.scanId);
+  const keys = appItemKeys(scan, i.app);
+  if (keys.length === 0) throw new ActionError('ITEMS_NOT_IN_SCAN');
+  const k = targetKey(i.app);
+  const before = (await getVaultTargets())[k] ?? null;
+  return withGitLab(ctx, 'VAULT_TOKENS', async (c) => {
+    const g = await c.findGroup(i.groupId);
+    if (!g || g.id !== i.groupId) throw new ActionError('VAULT_TARGET_NOT_FOUND');
+    const value: VaultTarget = { groupId: g.id, fullPath: g.full_path, setBy: ctx.actor.id, setAt: new Date().toISOString() };
+    // Mescla atômica no JSON: duas indicações simultâneas (de aplicações diferentes) não se perdem.
+    await prisma.$executeRaw`
+      INSERT INTO app_setting (key, value, updated_at, updated_by)
+      VALUES (${TARGETS_KEY}, jsonb_build_object(${k}::text, ${JSON.stringify(value)}::jsonb), now(), ${ctx.actor.id})
+      ON CONFLICT (key) DO UPDATE SET value = app_setting.value || EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by`;
+    await recordAudit({
+      action: 'VAULT_TARGET_SET',
+      result: 'SUCCESS',
+      actor: ctx.actor,
+      meta: ctx.meta,
+      reason: i.reason,
+      target: { type: 'gitlab_group', id: g.id, label: g.full_path },
+      metadata: { app: i.app, groupId: g.id, group: g.full_path, from: before ? before.fullPath : null, scanId: scan.id },
+    });
+    const refreshed = await refreshItemsWith(c, scan.id, keys);
+    return { fullPath: g.full_path, refreshed: refreshed.length };
+  });
+}
+
+/** Remove a indicação manual: a aplicação volta a depender do grupo raiz de mesmo nome. */
+export async function clearVaultTarget(ctx: Ctx, i: { scanId: string; app: string; reason?: string }): Promise<{ refreshed: number }> {
+  const scan = await ownDoneScan(ctx, i.scanId);
+  const k = targetKey(i.app);
+  const before = (await getVaultTargets())[k];
+  if (!before) return { refreshed: 0 };
+  await prisma.$executeRaw`
+    UPDATE app_setting SET value = value - ${k}::text, updated_at = now(), updated_by = ${ctx.actor.id} WHERE key = ${TARGETS_KEY}`;
+  await recordAudit({
+    action: 'VAULT_TARGET_CLEARED',
+    result: 'SUCCESS',
+    actor: ctx.actor,
+    meta: ctx.meta,
+    reason: i.reason,
+    target: { type: 'gitlab_group', id: before.groupId, label: before.fullPath },
+    metadata: { app: i.app, groupId: before.groupId, group: before.fullPath, scanId: scan.id },
+  });
+  const keys = appItemKeys(scan, i.app);
+  const refreshed = await withGitLab(ctx, 'VAULT_TOKENS', (c) => refreshItemsWith(c, scan.id, keys));
+  return { refreshed: refreshed.length };
+}
+
+/** Última varredura de cofres do operador (para a tela abrir já com a lista). */
+export async function latestVaultScan(actorUserId: string) {
+  const last = await prisma.adminScan.findFirst({
+    where: { actorUserId, kind: 'VAULT' },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true },
+  });
+  return last ? getScan(last.id, actorUserId, 'VAULT') : null;
 }

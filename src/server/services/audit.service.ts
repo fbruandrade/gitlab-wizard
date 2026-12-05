@@ -11,7 +11,7 @@ export interface Actor {
   username?: string | null;
 }
 export interface AuditTarget {
-  type: 'gitlab_user' | 'tool_user' | 'gitlab_token' | 'gitlab_project' | 'gitlab_runner';
+  type: 'gitlab_user' | 'tool_user' | 'gitlab_token' | 'gitlab_project' | 'gitlab_runner' | 'gitlab_group';
   id?: string | number | null;
   label?: string | null;
 }

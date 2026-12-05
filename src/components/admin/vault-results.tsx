@@ -1,9 +1,10 @@
 'use client';
-import { CircleCheck } from 'lucide-react';
+import { CircleCheck, RefreshCw, TriangleAlert } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
-import { executeVaultAction } from '@/app/(app)/admin/vault/actions';
+import { executeVaultAction, refreshVaultItemsAction, startVaultScanAction } from '@/app/(app)/admin/vault/actions';
+import { VaultTargetDialog } from '@/components/admin/vault-target-dialog';
 import { useSensitiveAction } from '@/components/auth/reauth-provider';
 import { Field } from '@/components/common/field';
 import { ScopeBadges } from '@/components/common/scope-badges';
@@ -14,10 +15,20 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { VAULT_CONFIRM_WORD } from '@/lib/admin-schemas';
-import { formatDate } from '@/lib/format';
+import { formatDate, formatDateTime } from '@/lib/format';
 import { messageFor } from '@/lib/messages';
 import { reasonSchema } from '@/lib/schemas';
-import { ACCESS_LEVELS, ACTION_LABEL, BLOCKED_LABEL, STATE_LABEL, daysUntil, type VaultItem, type VaultState } from '@/lib/vault-rules';
+import {
+  ACCESS_LEVELS,
+  ACTION_LABEL,
+  BLOCKED_LABEL,
+  STATE_LABEL,
+  daysUntil,
+  isBulkAction,
+  revokeIdsOf,
+  type VaultItem,
+  type VaultState,
+} from '@/lib/vault-rules';
 
 interface Summary {
   projects: number;
@@ -89,15 +100,37 @@ function Plan({ item }: { item: VaultItem }) {
           {v.op === 'CREATE' ? 'Criar' : 'Atualizar'} <code>{v.key}</code> em <code>/{item.targetGroup?.fullPath}</code>
         </div>
       ))}
-      {p.revokeTokenId !== null && <div>Revogar o token antigo (#{p.revokeTokenId}) só depois de validar o novo.</div>}
+      {item.action === 'REPLACE_ALL' ? (
+        <div className="text-destructive">
+          Revogar <strong>todos</strong> os {revokeIdsOf(p).length} tokens atuais ({revokeIdsOf(p).map((id) => `#${id}`).join(', ')}) só
+          depois de validar o novo.
+        </div>
+      ) : (
+        revokeIdsOf(p).length > 0 && <div>Revogar o token antigo (#{revokeIdsOf(p)[0]}) só depois de validar o novo.</div>
+      )}
     </div>
   );
 }
 
-export function VaultResults({ scanId, items, summary }: { scanId: string; items: VaultItem[]; summary: Summary }) {
+export function VaultResults({
+  scanId,
+  items,
+  summary,
+  scannedAt,
+  force = false,
+}: {
+  scanId: string;
+  items: VaultItem[];
+  summary: Summary;
+  scannedAt: Date | string;
+  force?: boolean;
+}) {
   const router = useRouter();
   const run = useSensitiveAction();
   const actionable = useMemo(() => items.filter((i) => i.action && !i.blockedReason), [items]);
+  // Selecionar todos pega só ações de lote: substituir vários tokens é escolha item a item.
+  const bulk = useMemo(() => actionable.filter((i) => isBulkAction(i.action)), [actionable]);
+  const [refreshing, setRefreshing] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [filter, setFilter] = useState<'ALL' | 'ACTION'>('ALL');
   const [open, setOpen] = useState(false);
@@ -108,7 +141,7 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
   const [result, setResult] = useState<ExecResult | null>(null);
 
   const shown = filter === 'ACTION' ? actionable : items;
-  const allSelected = actionable.length > 0 && actionable.every((i) => selected.has(i.key));
+  const allSelected = bulk.length > 0 && bulk.every((i) => selected.has(i.key));
   const toggle = (k: string) =>
     setSelected((s) => {
       const n = new Set(s);
@@ -117,6 +150,29 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
       return n;
     });
   const selectedItems = items.filter((i) => selected.has(i.key));
+  const replacing = selectedItems.filter((i) => i.action === 'REPLACE_ALL');
+
+  async function refreshOne(key: string) {
+    setRefreshing(key);
+    const res = await refreshVaultItemsAction({ scanId, keys: [key] });
+    setRefreshing(null);
+    if (!res.ok) return toast.error(res.message);
+    setSelected((s) => {
+      const n = new Set(s);
+      n.delete(key);
+      return n;
+    });
+    toast.success('Cofre verificado de novo no GitLab.');
+    router.refresh();
+  }
+
+  async function refreshAll() {
+    setRefreshing('*');
+    const res = await startVaultScanAction({ force });
+    setRefreshing(null);
+    if (!res.ok) return toast.error(res.message);
+    router.push(`/admin/vault?scan=${res.data.scanId}` as never);
+  }
 
   async function execute() {
     const parsed = reasonSchema.safeParse(reason);
@@ -137,6 +193,16 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
 
   return (
     <div className="space-y-4" data-testid="vault-results">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+        <span>
+          {force ? 'Com renovação forçada. ' : ''}O resultado fica salvo: renove um cofre (ícone ao lado do estado) ou tudo para conferir de
+          novo no GitLab.
+        </span>
+        <Button size="sm" variant="outline" disabled={refreshing !== null} onClick={() => void refreshAll()} data-testid="vault-refresh-all">
+          <RefreshCw aria-hidden="true" className={refreshing === '*' ? 'animate-spin' : undefined} />
+          Renovar tudo
+        </Button>
+      </div>
       <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm" data-testid="vault-summary">
         <span>
           <strong data-testid="vault-sum-actionable">{summary.actionable}</strong> com ação possível
@@ -209,11 +275,11 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
                 <input
                   type="checkbox"
                   checked={allSelected}
-                  onChange={() => setSelected(allSelected ? new Set() : new Set(actionable.slice(0, 50).map((i) => i.key)))}
+                  onChange={() => setSelected(allSelected ? new Set() : new Set(bulk.slice(0, 50).map((i) => i.key)))}
                   aria-label="Selecionar todos com ação"
                   data-testid="vault-select-all"
                 />
-                Selecionar todos com ação{actionable.length > 50 ? ' (primeiros 50)' : ''}
+                Selecionar todos com ação{bulk.length > 50 ? ' (primeiros 50)' : ''}
               </label>
               <label className="flex items-center gap-2">
                 <input type="checkbox" checked={filter === 'ACTION'} onChange={(e) => setFilter(e.target.checked ? 'ACTION' : 'ALL')} /> Só
@@ -245,6 +311,15 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
                     </li>
                   ))}
                 </ul>
+                {replacing.length > 0 && (
+                  <Alert variant="destructive" data-testid="vault-replace-warning">
+                    <TriangleAlert aria-hidden="true" />
+                    <AlertDescription>
+                      {replacing.length} cofre(s) terão <strong>todos</strong> os tokens atuais revogados. Se algum deles for usado fora da
+                      variável <code>DEVOPS_</code> (outra esteira, script), esse uso vai parar de funcionar.
+                    </AlertDescription>
+                  </Alert>
+                )}
                 <div className="space-y-3">
                   <Field id="vt-reason" label="Motivo / nº do chamado *" hint="Mínimo de 10 caracteres. Fica na auditoria.">
                     <Input id="vt-reason" value={reason} onChange={(e) => setReason(e.target.value)} autoComplete="off" />
@@ -306,6 +381,20 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
                   </TableCell>
                   <TableCell>
                     <Badge variant={variantFor(i.state)}>{STATE_LABEL[i.state]}</Badge>
+                    <div className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
+                      <span data-testid="vault-checked-at">{formatDateTime(i.checkedAt ?? scannedAt)}</span>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={refreshing !== null}
+                        onClick={() => void refreshOne(i.key)}
+                        aria-label={`Renovar ${i.projectPath}`}
+                        title="Verificar este cofre de novo no GitLab"
+                        data-testid="vault-refresh-item"
+                      >
+                        <RefreshCw aria-hidden="true" className={refreshing === i.key ? 'animate-spin' : undefined} />
+                      </Button>
+                    </div>
                   </TableCell>
                   <TableCell>
                     {i.tokens[0] ? (
@@ -322,7 +411,23 @@ export function VaultResults({ scanId, items, summary }: { scanId: string; items
                   <TableCell>
                     <Validity item={i} />
                   </TableCell>
-                  <TableCell>{i.targetGroup ? <code className="text-xs">/{i.targetGroup.fullPath}</code> : '—'}</TableCell>
+                  <TableCell>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {i.targetGroup ? <code className="text-xs">/{i.targetGroup.fullPath}</code> : <span>—</span>}
+                      {i.targetSource === 'MANUAL' && (
+                        <Badge variant="info" data-testid="vault-target-manual">
+                          indicado
+                        </Badge>
+                      )}
+                      {(!i.targetGroup || i.targetSource === 'MANUAL') && (
+                        <VaultTargetDialog
+                          scanId={scanId}
+                          app={i.app}
+                          manual={i.targetSource === 'MANUAL' ? (i.targetGroup?.fullPath ?? null) : null}
+                        />
+                      )}
+                    </div>
+                  </TableCell>
                   <TableCell>
                     <Plan item={i} />
                   </TableCell>

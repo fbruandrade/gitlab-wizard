@@ -11,7 +11,7 @@ import type { VaultItem } from '@/lib/vault-rules';
 import { requireAdminPage } from '@/server/auth/guards';
 import { getScan, recentScans } from '@/server/services/cleanup.service';
 import { resolveSelectedToken } from '@/server/token-selection';
-import { getVaultConfig } from '@/server/services/vault.service';
+import { getVaultConfig, latestVaultScan } from '@/server/services/vault.service';
 import { getAutoSettings, getAutoStatus } from '@/server/services/vault-auto.service';
 import { VaultAutoCard } from '@/components/admin/vault-auto-card';
 import { env } from '@/server/env';
@@ -29,7 +29,9 @@ export default async function VaultPage({ searchParams }: { searchParams: Promis
     getAutoStatus(),
   ]);
   const canVault = Boolean(token?.capabilities.includes('VAULT_TOKENS'));
-  const scan = scanId && /^[0-9a-f-]{36}$/.test(scanId) ? await getScan(scanId, session.user.id, 'VAULT') : null;
+  // Sem `?scan=`, abre na última varredura do operador: o resultado fica salvo entre visitas.
+  const scan =
+    scanId && /^[0-9a-f-]{36}$/.test(scanId) ? await getScan(scanId, session.user.id, 'VAULT') : await latestVaultScan(session.user.id);
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">
@@ -61,7 +63,13 @@ export default async function VaultPage({ searchParams }: { searchParams: Promis
                   </Alert>
                 )}
                 {scan.status === 'DONE' && (
-                  <VaultResults scanId={scan.id} items={(scan.items ?? []) as unknown as VaultItem[]} summary={scan.summary as never} />
+                  <VaultResults
+                    scanId={scan.id}
+                    items={(scan.items ?? []) as unknown as VaultItem[]}
+                    summary={scan.summary as never}
+                    scannedAt={scan.finishedAt ?? scan.createdAt}
+                    force={Boolean((scan.params as { force?: boolean } | null)?.force)}
+                  />
                 )}
               </CardContent>
             </Card>

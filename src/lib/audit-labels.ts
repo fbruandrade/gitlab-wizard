@@ -43,6 +43,9 @@ export const ACTION_LABELS: Record<string, string> = {
   VAULT_TOKEN_CREATED: 'Token de cofre criado',
   VAULT_TOKEN_ROTATED: 'Token de cofre rotacionado',
   VAULT_VARIABLE_WRITTEN: 'Variável do grupo gravada',
+  VAULT_REFRESHED: 'Cofres de token: itens renovados',
+  VAULT_TARGET_SET: 'Grupo de destino do cofre indicado',
+  VAULT_TARGET_CLEARED: 'Indicação de grupo de destino removida',
   GITLAB_POLICY_PAT_LIFETIME_SIMULATED: 'Simulação do prazo máximo do PAT',
   GITLAB_POLICY_PAT_LIFETIME_APPLIED: 'Prazo máximo do PAT aplicado no GitLab',
 };

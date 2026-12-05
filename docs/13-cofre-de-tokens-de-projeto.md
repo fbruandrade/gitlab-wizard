@@ -6,7 +6,9 @@
 >
 > **Diferenças em relação ao plano abaixo:**
 > - **Sem `vault_operation`/`vault_pending_secret`/`vault_mapping`/`vault_item`:** a varredura reutiliza `admin_scan` (tipo `VAULT`) e a configuração fica em `app_setting` (`vault.config`). Não é preciso guardar o segredo: o token novo só é gravado na variável do GitLab, e o antigo só é revogado depois. Se a gravação falhar, o novo é descartado; se o resultado for incerto (nem dá para reler a variável), **nada é revogado** e o item vira `NEEDS_ATTENTION`.
-> - **Sem exceção manual de grupo de destino:** quem não tem grupo raiz de mesmo nome aparece como `NO_TARGET_GROUP`, sem ação. Não há busca por aproximação.
+> - **Grupo de destino indicado manualmente** (adicionado em 04/12/2026): quem não tem grupo raiz de mesmo nome aparece como `NO_TARGET_GROUP` com o botão **Indicar destino**. A busca (`GET /groups?search=<sigla>&min_access_level=40`) já vem preenchida com a sigla (1º trecho do nome: `areacorp-jks` → `areacorp`) e só lista grupos em que o operador é Maintainer+. A escolha é **por aplicação** (vale para todos os ambientes), exige motivo, fica em `app_setting` (`vault.targets`, em vez da tabela `vault_mapping`), é auditada (`VAULT_TARGET_SET`/`VAULT_TARGET_CLEARED`) e passa a valer nas próximas varreduras e na rotação automática. Se o grupo indicado sumir, o cofre volta a `NO_TARGET_GROUP` (nunca grava em outro lugar). A execução ignora (`CHANGED`) o item cujo destino mudou desde o plano.
+> - **Vários tokens ativos → "Revogar todos e gerar um novo"** (`REPLACE_ALL`, adicionado em 04/12/2026): mesmo fluxo seguro (criar → gravar `DEVOPS_` → validar → revogar), mas revoga **todos** os tokens ativos listados na varredura. O token novo usa o **perfil padrão** configurado (não há "o token atual" para copiar). Só por escolha item a item: fica fora do "Selecionar todos", da renovação forçada e da rotação automática; o diálogo avisa que usos fora da `DEVOPS_` deixam de funcionar. Um antigo que não puder ser revogado não impede os demais (resultado `PARTIAL`/`OLD_NOT_REVOKED`, com a lista em `notRevoked` na auditoria). Se surgir outro token depois da varredura, o item é ignorado (`CHANGED`).
+> - **Resultado salvo e renovação** (adicionado em 04/12/2026): a tela abre na **última varredura do operador** (sem precisar de `?scan=`). Cada cofre guarda `checkedAt`; o ícone ao lado do estado **renova só aquele cofre** (somente leitura, `VAULT_REFRESHED`) e **Renovar tudo** faz uma varredura nova com os mesmos parâmetros. O limite de 6 h para aplicar passou a contar **por item** (um item renovado pode ser aplicado numa varredura antiga). Depois de aplicar, os itens executados são reinspecionados e a varredura gravada já mostra o estado novo. O plano passou de `revokeTokenId` para `revokeTokenIds[]` (varreduras antigas continuam legíveis).
 > - **Grupo raiz de um único nível** (ex.: `seguranca-corporativa`).
 > - **Trava por cofre só no processo** (instância única); a reavaliação imediatamente antes de aplicar cobre o resto. Execução **sequencial**, no máximo **50** cofres por vez.
 > - **Rotação nativa do GitLab não foi implementada** (só criar → trocar → revogar).
@@ -84,11 +86,11 @@ A ferramenta usa o **PAT do próprio operador** (como o resto). Exige: `api`, e 
 | `EXPIRED` | todos os tokens ativos vencidos | Criar/rotacionar (urgente) |
 | `EXPIRING` | menor validade ≤ N dias | Rotacionar |
 | `OK` | token válido e variáveis sincronizadas | — |
-| `NO_TARGET_GROUP` | não existe `/<aplicação>` | Escolher o grupo manualmente (§5) |
+| `NO_TARGET_GROUP` | não existe `/<aplicação>` nem indicação manual válida | **Indicar destino** (§5) |
 | `VARS_MISSING` | token ok, mas falta `PID_`/`DEVOPS_` | Criar variáveis |
 | `OUT_OF_SYNC` | `PID_` ≠ id do projeto, ou o valor de `DEVOPS_` não corresponde ao token ativo | Rotacionar/regravar |
 | `UNVERIFIED` | variável oculta/sem permissão de leitura | Informativo |
-| `MULTIPLE_TOKENS` | mais de um token ativo | Revisar (o plano não revoga o que não conhece) |
+| `MULTIPLE_TOKENS` | mais de um token ativo | **Revogar todos e gerar um novo** (`REPLACE_ALL`, só item a item) |
 
 ## 5. Descoberta do grupo de destino
 1. Tentativa direta: `GET /groups/<aplicação>` (path de grupo **raiz** = nome do projeto).

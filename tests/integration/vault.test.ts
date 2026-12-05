@@ -2,7 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { prisma } from '@/server/db';
 import { addToken } from '@/server/services/gitlab-token.service';
 import { getScan } from '@/server/services/cleanup.service';
-import { executeVault, getVaultConfig, startVaultScan, updateVaultConfig } from '@/server/services/vault.service';
+import {
+  clearVaultTarget,
+  executeVault,
+  getVaultConfig,
+  getVaultTargets,
+  latestVaultScan,
+  refreshVaultItems,
+  searchVaultTargets,
+  setVaultTarget,
+  startVaultScan,
+  updateVaultConfig,
+} from '@/server/services/vault.service';
 import type { VaultItem } from '@/lib/vault-rules';
 import { ctxFor, resetDb, seedUser, startGitLab } from '../support/app';
 import type { FakeGitLab } from '../support/fake-gitlab';
@@ -75,7 +86,7 @@ describe('varredura (somente leitura)', () => {
     expect(hml.action).toBe('ROTATE');
     expect(hml.targetGroup?.fullPath).toBe('areacorp-jks');
     expect(hml.checks).toEqual({ pid: 'OK', devops: 'OK' });
-    expect(hml.plan?.revokeTokenId).toBe(tHml.id);
+    expect(hml.plan?.revokeTokenIds).toEqual([tHml.id]);
     expect(hml.plan?.scopes).toEqual(['read_api']);
     expect(hml.plan?.vars).toEqual([{ key: 'DEVOPS_HML', op: 'UPDATE' }]);
 
@@ -142,7 +153,7 @@ describe('varredura (somente leitura)', () => {
     expect(st('semgrupo').state).toBe('NO_TARGET_GROUP');
     expect(st('semgrupo').action).toBeNull();
     expect(st('multi').state).toBe('MULTIPLE_TOKENS');
-    expect(st('multi').action).toBeNull();
+    expect(st('multi').action).toBe('REPLACE_ALL');
     expect(st('oculta').state).toBe('UNVERIFIED');
     expect(st('oculta').action).toBeNull();
   });
@@ -201,9 +212,9 @@ describe('varredura (somente leitura)', () => {
   it('inspectProject ignora projeto fora do formato', async () => {
     const w = await world();
     const { GitLabClient } = await import('@/server/gitlab/client');
-    const { inspectProject } = await import('@/server/services/vault.service');
+    const { inspectProject, targetResolver } = await import('@/server/services/vault.service');
     const c = new GitLabClient(fake.tokens.values().next().value!.token);
-    expect(await inspectProject(c, { id: 1, path_with_namespace: 'x/y/z' }, await getVaultConfig(), new Map())).toBeNull();
+    expect(await inspectProject(c, { id: 1, path_with_namespace: 'x/y/z' }, await getVaultConfig(), targetResolver())).toBeNull();
     void w;
   });
 
@@ -421,8 +432,13 @@ describe('execução', () => {
     expect(
       await code(executeVault(w.ctx, { scanId: w.scanId, keys: Array.from({ length: 51 }, (_, i) => `project:${i}`), reason: why })),
     ).toBe('TOO_MANY_ITEMS');
-    await prisma.adminScan.update({ where: { id: w.scanId }, data: { finishedAt: new Date(Date.now() - 7 * 3_600_000) } });
+    // A idade conta por item: varredura e item verificados há 7 h → velho demais; renovar o item libera a execução.
+    const old = new Date(Date.now() - 7 * 3_600_000);
+    const aged = w.items.map((i) => ({ ...i, checkedAt: old.toISOString() }));
+    await prisma.adminScan.update({ where: { id: w.scanId }, data: { finishedAt: old, items: aged as never } });
     expect(await code(executeVault(w.ctx, { scanId: w.scanId, keys: [w.hml.key], reason: why }))).toBe('SCAN_STALE');
+    await refreshVaultItems(w.ctx, { scanId: w.scanId, keys: [w.hml.key] });
+    expect(await executeVault(w.ctx, { scanId: w.scanId, keys: [w.hml.key], reason: why })).toMatchObject({ done: 1 });
   });
 
   it('a varredura de outro admin não pode ser executada', async () => {
@@ -455,7 +471,7 @@ describe('renovação forçada', () => {
     expect(byEnv((await scan(w.ctx)).items, 'hml').action).toBeNull();
     const it = byEnv((await forcedScan(w.ctx)).items, 'hml');
     expect(it).toMatchObject({ state: 'OK', action: 'ROTATE', forced: true });
-    expect(it.plan?.revokeTokenId).toBe(w.old.id);
+    expect(it.plan?.revokeTokenIds).toEqual([w.old.id]);
     expect(fake.requests.filter((r) => r.method !== 'GET')).toEqual([]); // ainda é dry-run
   });
 
@@ -471,10 +487,12 @@ describe('renovação forçada', () => {
     expect((a.metadata as { forced: boolean }).forced).toBe(true);
   });
 
-  it('cofre com mais de um token ativo não é forçado', async () => {
+  it('cofre com mais de um token ativo não é forçado (a ação é a substituição explícita)', async () => {
     const w = await okWorld();
     fake.addProjectToken(w.vaultHml.id, { expires_at: inDays(300) });
-    expect(byEnv((await forcedScan(w.ctx)).items, 'hml')).toMatchObject({ state: 'MULTIPLE_TOKENS', action: null });
+    const it = byEnv((await forcedScan(w.ctx)).items, 'hml');
+    expect(it).toMatchObject({ state: 'MULTIPLE_TOKENS', action: 'REPLACE_ALL' });
+    expect(it.forced).toBeUndefined();
   });
 });
 
@@ -496,5 +514,238 @@ describe('configuração', () => {
     // valor corrompido no banco → volta ao padrão em vez de quebrar
     await prisma.appSetting.update({ where: { key: 'vault.config' }, data: { value: { warnDays: -5 } } });
     expect((await getVaultConfig()).warnDays).toBe(30);
+  });
+});
+
+describe('resultado salvo e renovação', () => {
+  it('a última varredura do operador fica disponível ao voltar à tela; a de outro admin não', async () => {
+    const w = await world();
+    expect(await latestVaultScan(w.ctx.actor.id)).toBeNull();
+    await scan(w.ctx);
+    const { scan: second } = await scan(w.ctx);
+    expect((await latestVaultScan(w.ctx.actor.id))?.id).toBe(second.id);
+    const bob = await seedUser('bob', 'admin', { mustChangePassword: false });
+    expect(await latestVaultScan(bob.id)).toBeNull();
+  });
+
+  it('renovar um item relê só esse cofre no GitLab e atualiza a varredura gravada (estado, resumo, data)', async () => {
+    const w = await world();
+    const t = fake.addProjectToken(w.vaultHml.id, { expires_at: inDays(200) });
+    const { scan: s, items } = await scan(w.ctx);
+    const hml = byEnv(items, 'hml');
+    expect(hml.state).toBe('VARS_MISSING');
+    expect(hml.checkedAt).toBeTruthy();
+
+    fake.setVariable(w.appGroup.id, 'PID_HML', String(w.vaultHml.id));
+    fake.setVariable(w.appGroup.id, 'DEVOPS_HML', t.token);
+    fake.requests.length = 0;
+    await new Promise((r) => setTimeout(r, 5));
+    expect(await refreshVaultItems(w.ctx, { scanId: s.id, keys: [hml.key] })).toEqual({ refreshed: 1 });
+    expect(fake.requests.filter((r) => r.method !== 'GET')).toEqual([]); // só leitura
+    expect(fake.requests.some((r) => r.path.includes(`/projects/${w.vaultPrd.id}/`))).toBe(false); // prd não foi relido
+
+    const after = (await getScan(s.id, w.ctx.actor.id, 'VAULT'))!;
+    const list = after.items as unknown as VaultItem[];
+    expect(byEnv(list, 'hml')).toMatchObject({ state: 'OK', action: null });
+    expect(byEnv(list, 'hml').checkedAt! > hml.checkedAt!).toBe(true);
+    expect(byEnv(list, 'prd')).toEqual(byEnv(items, 'prd'));
+    expect((after.summary as { byState: Record<string, number> }).byState).toMatchObject({ OK: 1 });
+    expect(await prisma.auditLog.count({ where: { action: 'VAULT_REFRESHED' } })).toBe(1);
+  });
+
+  it('renovar: validações (item fora da varredura, varredura de outro admin, item que ficou inacessível)', async () => {
+    const w = await world();
+    const { scan: s, items } = await scan(w.ctx);
+    expect(await code(refreshVaultItems(w.ctx, { scanId: s.id, keys: ['project:99999'] }))).toBe('ITEMS_NOT_IN_SCAN');
+    const bob = await seedUser('bob', 'admin', { mustChangePassword: false });
+    expect(await code(refreshVaultItems(ctxFor(bob), { scanId: s.id, keys: [items[0]!.key] }))).toBe('SCAN_NOT_FOUND');
+
+    fake.fault({ match: new RegExp(`^GET /projects/${w.vaultHml.id}/access_tokens$`), status: 403 });
+    await refreshVaultItems(w.ctx, { scanId: s.id, keys: [byEnv(items, 'hml').key] });
+    const after = (await getScan(s.id, w.ctx.actor.id, 'VAULT'))!;
+    expect((after.items as unknown as VaultItem[]).map((i) => i.env)).toEqual(['prd']);
+    expect((after.summary as { inaccessible: { projectPath: string }[] }).inaccessible.map((p) => p.projectPath)).toEqual([
+      'seguranca-corporativa/hml/areacorp-jks',
+    ]);
+  });
+
+  it('depois de aplicar, a varredura gravada já mostra o estado novo', async () => {
+    const w = await world();
+    fake.addProjectToken(w.vaultHml.id, { expires_at: inDays(5) });
+    const { scan: s, items } = await scan(w.ctx);
+    await executeVault(w.ctx, { scanId: s.id, keys: [byEnv(items, 'hml').key], reason: why });
+    const after = (await getScan(s.id, w.ctx.actor.id, 'VAULT'))!.items as unknown as VaultItem[];
+    expect(byEnv(after, 'hml')).toMatchObject({ state: 'OK', action: null });
+  });
+});
+
+describe('vários tokens ativos: revogar todos e gerar um novo', () => {
+  async function multiWorld() {
+    const w = await world();
+    const a = fake.addProjectToken(w.vaultHml.id, { name: 'antigo-a', expires_at: inDays(100), scopes: ['api'] });
+    const b = fake.addProjectToken(w.vaultHml.id, { name: 'antigo-b', expires_at: inDays(200) });
+    fake.setVariable(w.appGroup.id, 'PID_HML', String(w.vaultHml.id));
+    fake.setVariable(w.appGroup.id, 'DEVOPS_HML', a.token, { protected: true });
+    const { scan: s, items } = await scan(w.ctx);
+    return { ...w, a, b, scanId: s.id, hml: byEnv(items, 'hml') };
+  }
+  const live = (projectId: number) =>
+    [...fake.tokens.values()].filter((t) => (t as { projectId?: number }).projectId === projectId && !t.revoked);
+
+  it('plano: perfil padrão, revoga os dois; a varredura não escreve nada', async () => {
+    const w = await multiWorld();
+    expect(w.hml).toMatchObject({ state: 'MULTIPLE_TOKENS', action: 'REPLACE_ALL' });
+    expect(w.hml.plan).toMatchObject({ scopes: ['read_api'], accessLevel: 40 });
+    expect([...w.hml.plan!.revokeTokenIds].sort()).toEqual([w.a.id, w.b.id].sort());
+    expect(fake.requests.filter((r) => r.method !== 'GET')).toEqual([]);
+  });
+
+  it('aplica: cria um token novo, grava DEVOPS_ (preservando protected), valida e revoga todos os antigos', async () => {
+    const w = await multiWorld();
+    const r = await executeVault(w.ctx, { scanId: w.scanId, keys: [w.hml.key], reason: why });
+    expect(r).toMatchObject({ done: 1, failed: 0, partial: 0 });
+    expect(w.a.revoked && w.b.revoked).toBe(true);
+    const [novo, ...rest] = live(w.vaultHml.id);
+    expect(rest).toEqual([]);
+    const v = fake.variables.get(`${w.appGroup.id}:DEVOPS_HML`)!;
+    expect(v.value).toBe(novo!.token);
+    expect(v.protected).toBe(true);
+    const a = await prisma.auditLog.findFirstOrThrow({ where: { action: 'VAULT_TOKEN_ROTATED', result: 'SUCCESS' } });
+    expect(a.metadata).toMatchObject({ replaceAll: true, newTokenId: novo!.id });
+    expect([...(a.metadata as { oldTokenIds: number[] }).oldTokenIds].sort()).toEqual([w.a.id, w.b.id].sort());
+    expect(JSON.stringify(await prisma.auditLog.findMany())).not.toContain(novo!.token);
+  });
+
+  it('um antigo não pode ser revogado: os demais são, e o resultado é parcial', async () => {
+    const w = await multiWorld();
+    fake.fault({ match: new RegExp(`^DELETE /projects/${w.vaultHml.id}/access_tokens/${w.a.id}$`), status: 500 });
+    const r = await executeVault(w.ctx, { scanId: w.scanId, keys: [w.hml.key], reason: why });
+    expect(r).toMatchObject({ partial: 1 });
+    expect(r.results[0]!.code).toBe('OLD_NOT_REVOKED');
+    expect(w.a.revoked).toBeFalsy();
+    expect(w.b.revoked).toBe(true);
+    const a = await prisma.auditLog.findFirstOrThrow({ where: { action: 'VAULT_TOKEN_ROTATED', result: 'PARTIAL' } });
+    expect((a.metadata as { notRevoked: { tokenId: number }[] }).notRevoked).toEqual([{ tokenId: w.a.id, error: expect.any(String) }]);
+  });
+
+  it('surgiu mais um token depois da varredura: ignora (CHANGED) e não revoga nada', async () => {
+    const w = await multiWorld();
+    fake.addProjectToken(w.vaultHml.id, { expires_at: inDays(50) });
+    const r = await executeVault(w.ctx, { scanId: w.scanId, keys: [w.hml.key], reason: why });
+    expect(r.results[0]).toMatchObject({ status: 'SKIPPED', code: 'CHANGED' });
+    expect(w.a.revoked || w.b.revoked).toBeFalsy();
+  });
+});
+
+describe('grupo de destino indicado manualmente', () => {
+  async function noTargetWorld() {
+    const op = fake.addUser({ username: 'operador' });
+    const opPat = fake.addToken(op.id, { scopes: ['api'] });
+    const admin = await seedUser('alice', 'admin', { mustChangePassword: false });
+    const ctx = ctxFor(admin);
+    await addToken(ctx, opPat.token);
+    const root = fake.addGroup('seguranca-corporativa');
+    const hml = fake.addGroup('hml', root.id);
+    const prd = fake.addGroup('prd', root.id);
+    const vaultHml = fake.addProject(hml.id, 'areacorp-jks');
+    const vaultPrd = fake.addProject(prd.id, 'areacorp-jks');
+    // Não existe /areacorp-jks; o grupo real da aplicação tem outro nome.
+    const parent = fake.addGroup('areacorp');
+    const real = fake.addGroup('jenkins', parent.id);
+    fake.addProjectToken(vaultHml.id, { expires_at: inDays(5) });
+    const { scan: s, items } = await scan(ctx);
+    return { ctx, real, vaultHml, vaultPrd, scanId: s.id, items };
+  }
+
+  it('busca pela sigla e indica o destino: vale para todos os ambientes, é auditado e entra no plano', async () => {
+    const w = await noTargetWorld();
+    expect(w.items.every((i) => i.state === 'NO_TARGET_GROUP' && i.action === null)).toBe(true);
+
+    const found = await searchVaultTargets(w.ctx, 'areacorp');
+    expect(found.map((g) => g.fullPath)).toEqual(expect.arrayContaining(['areacorp', 'areacorp/jenkins']));
+    const req = fake.requests.find((r) => r.method === 'GET' && r.path === '/groups')!;
+    expect(req).toBeTruthy();
+
+    fake.requests.length = 0;
+    const out = await setVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', groupId: w.real.id, reason: why });
+    expect(out).toEqual({ fullPath: 'areacorp/jenkins', refreshed: 2 });
+    expect(fake.requests.filter((r) => r.method !== 'GET')).toEqual([]); // indicar não escreve no GitLab
+
+    const items = (await getScan(w.scanId, w.ctx.actor.id, 'VAULT'))!.items as unknown as VaultItem[];
+    expect(byEnv(items, 'hml')).toMatchObject({
+      targetGroup: { id: w.real.id, fullPath: 'areacorp/jenkins' },
+      targetSource: 'MANUAL',
+      state: 'EXPIRING',
+      action: 'ROTATE',
+    });
+    expect(byEnv(items, 'prd')).toMatchObject({ targetSource: 'MANUAL', state: 'NO_TOKEN', action: 'CREATE' });
+    expect((await getVaultTargets())['areacorp-jks']).toMatchObject({ groupId: w.real.id, fullPath: 'areacorp/jenkins' });
+    const a = await prisma.auditLog.findFirstOrThrow({ where: { action: 'VAULT_TARGET_SET' } });
+    expect(a.metadata).toMatchObject({ app: 'areacorp-jks', group: 'areacorp/jenkins', from: null });
+
+    // próxima varredura já usa a indicação, e aplicar grava as variáveis no grupo escolhido
+    const { scan: s2, items: again } = await scan(w.ctx);
+    expect(byEnv(again, 'hml').targetSource).toBe('MANUAL');
+    const r = await executeVault(w.ctx, { scanId: s2.id, keys: [byEnv(again, 'prd').key], reason: why });
+    expect(r).toMatchObject({ done: 1 });
+    expect(fake.variables.get(`${w.real.id}:PID_PRD`)!.value).toBe(String(w.vaultPrd.id));
+    expect(fake.variables.get(`${w.real.id}:DEVOPS_PRD`)).toBeTruthy();
+    const rot = await prisma.auditLog.findFirstOrThrow({ where: { action: 'VAULT_TOKEN_ROTATED', result: 'SUCCESS' } });
+    expect(rot.metadata).toMatchObject({ manualTarget: true, group: 'areacorp/jenkins' });
+  });
+
+  it('remover a indicação volta o cofre a ficar sem destino', async () => {
+    const w = await noTargetWorld();
+    await setVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', groupId: w.real.id, reason: why });
+    expect(await clearVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', reason: why })).toEqual({ refreshed: 2 });
+    expect(await getVaultTargets()).toEqual({});
+    const items = (await getScan(w.scanId, w.ctx.actor.id, 'VAULT'))!.items as unknown as VaultItem[];
+    expect(items.every((i) => i.state === 'NO_TARGET_GROUP' && !i.targetSource)).toBe(true);
+    expect(await prisma.auditLog.count({ where: { action: 'VAULT_TARGET_CLEARED' } })).toBe(1);
+    expect(await clearVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', reason: why })).toEqual({ refreshed: 0 });
+  });
+
+  it('indicações de aplicações diferentes não se sobrescrevem', async () => {
+    const w = await noTargetWorld();
+    fake.addProject(w.vaultHml.groupId, 'outra-app');
+    const { scan: s } = await scan(w.ctx);
+    await Promise.all([
+      setVaultTarget(w.ctx, { scanId: s.id, app: 'areacorp-jks', groupId: w.real.id, reason: why }),
+      setVaultTarget(w.ctx, { scanId: s.id, app: 'outra-app', groupId: w.real.id, reason: why }),
+    ]);
+    expect(Object.keys(await getVaultTargets()).sort()).toEqual(['areacorp-jks', 'outra-app']);
+  });
+
+  it('grupo inexistente, aplicação fora da varredura ou varredura alheia são recusados', async () => {
+    const w = await noTargetWorld();
+    expect(await code(setVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', groupId: 987654, reason: why }))).toBe(
+      'VAULT_TARGET_NOT_FOUND',
+    );
+    expect(await code(setVaultTarget(w.ctx, { scanId: w.scanId, app: 'nao-existe', groupId: w.real.id, reason: why }))).toBe(
+      'ITEMS_NOT_IN_SCAN',
+    );
+    const bob = await seedUser('bob', 'admin', { mustChangePassword: false });
+    expect(await code(setVaultTarget(ctxFor(bob), { scanId: w.scanId, app: 'areacorp-jks', groupId: w.real.id, reason: why }))).toBe(
+      'SCAN_NOT_FOUND',
+    );
+    expect(await getVaultTargets()).toEqual({});
+  });
+
+  it('grupo indicado foi apagado no GitLab: o cofre volta a ficar sem destino (não grava em lugar errado)', async () => {
+    const w = await noTargetWorld();
+    await setVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', groupId: w.real.id, reason: why });
+    fake.groups.delete(w.real.id);
+    const { items } = await scan(w.ctx);
+    expect(items.every((i) => i.state === 'NO_TARGET_GROUP' && i.action === null)).toBe(true);
+  });
+
+  it('destino trocado depois da varredura: a execução ignora o item (CHANGED)', async () => {
+    const w = await noTargetWorld();
+    await setVaultTarget(w.ctx, { scanId: w.scanId, app: 'areacorp-jks', groupId: w.real.id, reason: why });
+    const { scan: s, items } = await scan(w.ctx);
+    const other = fake.addGroup('areacorp-novo');
+    await prisma.$executeRaw`UPDATE app_setting SET value = jsonb_set(value, '{areacorp-jks,groupId}', ${String(other.id)}::jsonb) WHERE key = 'vault.targets'`;
+    const r = await executeVault(w.ctx, { scanId: s.id, keys: [byEnv(items, 'hml').key], reason: why });
+    expect(r.results[0]).toMatchObject({ status: 'SKIPPED', code: 'CHANGED' });
   });
 });

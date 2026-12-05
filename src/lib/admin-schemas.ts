@@ -45,12 +45,23 @@ export const vaultConfigSchema = z.object({
 });
 export const startVaultScanSchema = z.object({ force: z.boolean().default(false) });
 export const VAULT_CONFIRM_WORD = 'APLICAR';
+const vaultKeysSchema = z
+  .array(z.string().regex(/^project:\d+$/))
+  .min(1)
+  .max(50);
+export const refreshVaultSchema = z.object({ scanId: z.uuid(), keys: vaultKeysSchema });
+export const searchVaultTargetsSchema = z.object({ q: z.string().trim().min(2).max(100) });
+const vaultAppSchema = z.string().trim().min(1).max(255);
+export const setVaultTargetSchema = z.object({
+  scanId: z.uuid(),
+  app: vaultAppSchema,
+  groupId: z.number().int().positive(),
+  reason: reasonSchema,
+});
+export const clearVaultTargetSchema = z.object({ scanId: z.uuid(), app: vaultAppSchema, reason: reasonSchema });
 export const executeVaultSchema = z.object({
   scanId: z.uuid(),
-  keys: z
-    .array(z.string().regex(/^project:\d+$/))
-    .min(1)
-    .max(50),
+  keys: vaultKeysSchema,
   reason: reasonSchema,
   confirm: z.literal(VAULT_CONFIRM_WORD),
 });

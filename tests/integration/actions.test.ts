@@ -176,6 +176,10 @@ describe('ações de ADMINISTRAÇÃO DA FERRAMENTA (role=admin no SERVIDOR)', ()
       vault.saveVaultConfigAction({ rootGroup: 'x', warnDays: 30, lifetimeDays: 90, scopes: ['read_api'], accessLevel: 40 }),
       vault.startVaultScanAction({ force: true }),
       vault.executeVaultAction({ scanId: crypto.randomUUID(), keys: ['project:1'], reason: why, confirm: 'APLICAR' }),
+      vault.refreshVaultItemsAction({ scanId: crypto.randomUUID(), keys: ['project:1'] }),
+      vault.searchVaultTargetsAction({ q: 'app' }),
+      vault.setVaultTargetAction({ scanId: crypto.randomUUID(), app: 'x', groupId: 1, reason: why }),
+      vault.clearVaultTargetAction({ scanId: crypto.randomUUID(), app: 'x', reason: why }),
       policies.savePatLifetimeToolAction({ days: 30 }),
       policies.simulatePatLifetimeAction({ days: 30 }),
       policies.applyPatLifetimeGitLabAction({ scanId: crypto.randomUUID(), days: 30, reason: why, confirm: 'APLICAR 30' }),
@@ -318,6 +322,18 @@ describe('ações do COFRE DE TOKENS', () => {
     const out = ok<{ done: number }>(await vault.executeVaultAction({ scanId, keys: [key], reason: why, confirm: 'APLICAR' }));
     expect(out.done).toBe(1);
     expect(fake.variables.get(`${[...fake.groups.values()].find((g) => g.path === 'app-x')!.id}:PID_HML`)!.value).toBe(String(project.id));
+
+    // renovar item, buscar e indicar/remover destino
+    expect(fail(await vault.refreshVaultItemsAction({ scanId, keys: [] })).code).toBe('VALIDATION');
+    expect(ok<{ refreshed: number }>(await vault.refreshVaultItemsAction({ scanId, keys: [key] })).refreshed).toBe(1);
+    expect(fail(await vault.searchVaultTargetsAction({ q: 'a' })).code).toBe('VALIDATION');
+    const groups = ok<{ id: number; fullPath: string }[]>(await vault.searchVaultTargetsAction({ q: 'app' }));
+    const target = groups.find((g) => g.fullPath === 'app-x')!;
+    expect(fail(await vault.setVaultTargetAction({ scanId, app: 'app-x', groupId: target.id, reason: 'curto' })).code).toBe('VALIDATION');
+    expect(ok<{ fullPath: string }>(await vault.setVaultTargetAction({ scanId, app: 'app-x', groupId: target.id, reason: why })).fullPath).toBe(
+      'app-x',
+    );
+    expect(ok<{ refreshed: number }>(await vault.clearVaultTargetAction({ scanId, app: 'app-x', reason: why })).refreshed).toBe(1);
   });
 });
 

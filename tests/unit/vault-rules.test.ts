@@ -3,11 +3,15 @@ import { executeVaultSchema, startVaultScanSchema, vaultConfigSchema, VAULT_CONF
 import {
   classifyVault,
   daysUntil,
+  isBulkAction,
   isExpired,
   newExpiry,
   nextTokenName,
   parseVaultPath,
   pidVarName,
+  revokeIdsOf,
+  targetKey,
+  targetSearchHint,
   tokenVarName,
   validateVaultConfig,
   VAULT_DEFAULTS,
@@ -85,7 +89,7 @@ describe('classifyVault', () => {
   it('sem token → CREATE com as duas variáveis e o perfil padrão', () => {
     const r = classifyVault(base({ tokens: [], checks: { pid: 'MISSING', devops: 'MISSING' } }));
     expect(r).toMatchObject({ state: 'NO_TOKEN', action: 'CREATE' });
-    expect(r.plan).toMatchObject({ scopes: ['read_api'], accessLevel: 40, revokeTokenId: null, expiresAt: day(180) });
+    expect(r.plan).toMatchObject({ scopes: ['read_api'], accessLevel: 40, revokeTokenIds: [], expiresAt: day(180) });
     expect(r.plan!.vars).toEqual([
       { key: 'DEVOPS_HML', op: 'CREATE' },
       { key: 'PID_HML', op: 'CREATE' },
@@ -94,28 +98,45 @@ describe('classifyVault', () => {
   it('vencido (por data) é tratado como sem token ativo → CREATE', () => {
     const r = classifyVault(base({ tokens: [tok(1, -5)] }));
     expect(r).toMatchObject({ state: 'EXPIRED', action: 'CREATE' });
-    expect(r.plan!.revokeTokenId).toBeNull();
+    expect(r.plan!.revokeTokenIds).toEqual([]);
   });
   it('vence dentro do alerta → ROTATE preservando escopos/papel e revogando o antigo', () => {
     const r = classifyVault(base({ tokens: [tok(7, 30, { scopes: ['read_api', 'read_repository'], accessLevel: 30 })] }));
     expect(r).toMatchObject({ state: 'EXPIRING', action: 'ROTATE' });
-    expect(r.plan).toMatchObject({ scopes: ['read_api', 'read_repository'], accessLevel: 30, revokeTokenId: 7 });
+    expect(r.plan).toMatchObject({ scopes: ['read_api', 'read_repository'], accessLevel: 30, revokeTokenIds: [7] });
     expect(r.plan!.vars).toEqual([{ key: 'DEVOPS_HML', op: 'UPDATE' }]);
     expect(classifyVault(base({ tokens: [tok(7, 31)] })).state).toBe('OK'); // 31 dias: fora do alerta
   });
   it('token sem validade nunca "vence"', () => expect(classifyVault(base({ tokens: [tok(1, null)] })).state).toBe('OK'));
-  it('mais de um token ativo e grupo ausente nunca geram ação', () => {
-    expect(classifyVault(base({ tokens: [tok(1, 100), tok(2, 100)] }))).toMatchObject({
+  it('mais de um token ativo → REPLACE_ALL com o perfil padrão, revogando todos (inclusive vencidos listados)', () => {
+    const r = classifyVault(base({ tokens: [tok(1, 100, { scopes: ['api'] }), tok(2, 100), tok(3, -2)] }));
+    expect(r).toMatchObject({ state: 'MULTIPLE_TOKENS', action: 'REPLACE_ALL' });
+    expect(r.plan).toMatchObject({
+      tokenName: 'cofre-hml-areacorp-jks-20261116',
+      scopes: VAULT_DEFAULTS.scopes,
+      accessLevel: VAULT_DEFAULTS.accessLevel,
+      revokeTokenIds: [1, 2, 3],
+    });
+    expect(r.plan!.vars).toEqual([{ key: 'DEVOPS_HML', op: 'UPDATE' }]);
+    expect(r.forced).toBeUndefined();
+  });
+  it('vários tokens sem grupo de destino, ou com variável bloqueada, não geram ação; grupo ausente também não', () => {
+    expect(classifyVault(base({ targetGroup: null, tokens: [tok(1, 100), tok(2, 100)] }))).toMatchObject({
       state: 'MULTIPLE_TOKENS',
       action: null,
       plan: null,
     });
+    expect(classifyVault(base({ blockedReason: 'VAR_SCOPE', tokens: [tok(1, 100), tok(2, 100)] }))).toMatchObject({ action: null });
     expect(classifyVault(base({ targetGroup: null, tokens: [] }))).toMatchObject({ state: 'NO_TARGET_GROUP', action: null });
+  });
+  it('origem do destino só é registrada quando há destino', () => {
+    expect(classifyVault(base({ targetSource: 'MANUAL' })).targetSource).toBe('MANUAL');
+    expect(classifyVault(base({ targetSource: 'MANUAL', targetGroup: null })).targetSource).toBeUndefined();
   });
   it('só PID ausente/divergente → WRITE_VARS, sem criar nem revogar token', () => {
     const miss = classifyVault(base({ checks: { pid: 'MISSING', devops: 'OK' } }));
     expect(miss).toMatchObject({ state: 'VARS_MISSING', action: 'WRITE_VARS' });
-    expect(miss.plan).toMatchObject({ revokeTokenId: null, vars: [{ key: 'PID_HML', op: 'CREATE' }] });
+    expect(miss.plan).toMatchObject({ revokeTokenIds: [], vars: [{ key: 'PID_HML', op: 'CREATE' }] });
     const diff = classifyVault(base({ checks: { pid: 'MISMATCH', devops: 'OK' } }));
     expect(diff).toMatchObject({ state: 'OUT_OF_SYNC', action: 'WRITE_VARS' });
     expect(diff.plan!.vars).toEqual([{ key: 'PID_HML', op: 'UPDATE' }]);
@@ -143,7 +164,7 @@ describe('renovação forçada', () => {
     expect(classifyVault(base()).action).toBeNull();
     const r = classifyVault(base({ force: true, tokens: [tok(7, 200)] }));
     expect(r).toMatchObject({ state: 'OK', action: 'ROTATE', forced: true });
-    expect(r.plan).toMatchObject({ revokeTokenId: 7, vars: [{ key: 'DEVOPS_HML', op: 'UPDATE' }] });
+    expect(r.plan).toMatchObject({ revokeTokenIds: [7], vars: [{ key: 'DEVOPS_HML', op: 'UPDATE' }] });
   });
   it('também vale para variável não verificável (oculta)', () => {
     expect(classifyVault(base({ force: true, checks: { pid: 'OK', devops: 'UNVERIFIED' } }))).toMatchObject({
@@ -156,10 +177,34 @@ describe('renovação forçada', () => {
     expect(classifyVault(base({ force: true, tokens: [tok(1, 5)] })).forced).toBeUndefined();
   });
   it('não força vários tokens, nem sem grupo de destino, nem sem token, nem variável bloqueada', () => {
-    expect(classifyVault(base({ force: true, tokens: [tok(1, 100), tok(2, 100)] })).action).toBeNull();
+    expect(classifyVault(base({ force: true, tokens: [tok(1, 100), tok(2, 100)] }))).toMatchObject({ action: 'REPLACE_ALL' });
+    expect(classifyVault(base({ force: true, tokens: [tok(1, 100), tok(2, 100)] })).forced).toBeUndefined();
     expect(classifyVault(base({ force: true, targetGroup: null })).action).toBeNull();
     expect(classifyVault(base({ force: true, tokens: [], checks: { pid: 'OK', devops: 'OK' } })).forced).toBeUndefined();
     expect(classifyVault(base({ force: true, blockedReason: 'VAR_SCOPE' }))).toMatchObject({ action: null, plan: null });
+  });
+});
+
+describe('auxiliares de destino e de plano', () => {
+  it('isBulkAction deixa REPLACE_ALL fora do lote', () => {
+    expect(isBulkAction('ROTATE')).toBe(true);
+    expect(isBulkAction('REPLACE_ALL')).toBe(false);
+    expect(isBulkAction(null)).toBe(false);
+  });
+  it('revokeIdsOf aceita o formato antigo (revokeTokenId) das varreduras gravadas', () => {
+    const plan = classifyVault(base({ tokens: [tok(7, 5)] })).plan!;
+    expect(revokeIdsOf(plan)).toEqual([7]);
+    expect(revokeIdsOf(null)).toEqual([]);
+    const legacy: Partial<typeof plan> = { ...plan };
+    delete legacy.revokeTokenIds;
+    expect(revokeIdsOf({ ...legacy, revokeTokenId: 9 } as never)).toEqual([9]);
+    expect(revokeIdsOf({ ...legacy, revokeTokenId: null } as never)).toEqual([]);
+  });
+  it('sigla sugerida e chave da indicação', () => {
+    expect(targetSearchHint('areacorp-jks')).toBe('areacorp');
+    expect(targetSearchHint('_x')).toBe('x');
+    expect(targetSearchHint('---')).toBe('---');
+    expect(targetKey('AreaCorp-JKS')).toBe('areacorp-jks');
   });
 });
 

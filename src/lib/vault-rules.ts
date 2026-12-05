@@ -1,5 +1,6 @@
 // Regras do cofre de tokens de projeto (docs/13). PURO e client-safe: caminho → ambiente/aplicação, estado e ação sugerida.
-// Princípio: na dúvida, NÃO age. Mais de um token ativo, grupo de destino incerto ou variável ilegível nunca viram ação automática.
+// Princípio: na dúvida, NÃO age. Grupo de destino incerto ou variável ilegível nunca viram ação; mais de um token ativo só
+// vira ação (REPLACE_ALL) por escolha explícita do operador — nunca na seleção em lote nem na rotação automática.
 
 export interface VaultConfig {
   /** Caminho do grupo raiz dos cofres, ex.: `seguranca-corporativa`. */
@@ -37,7 +38,8 @@ export const VAULT_TOKEN_PREFIX = 'DEVOPS_';
 export type VaultState =
   'OK' | 'NO_TOKEN' | 'EXPIRED' | 'EXPIRING' | 'NO_TARGET_GROUP' | 'VARS_MISSING' | 'OUT_OF_SYNC' | 'UNVERIFIED' | 'MULTIPLE_TOKENS';
 
-export type VaultAction = 'CREATE' | 'ROTATE' | 'WRITE_VARS';
+/** REPLACE_ALL: vários tokens ativos → cria um novo, grava, valida e revoga TODOS os antigos. */
+export type VaultAction = 'CREATE' | 'ROTATE' | 'WRITE_VARS' | 'REPLACE_ALL';
 export type VarCheck = 'OK' | 'MISSING' | 'MISMATCH' | 'UNVERIFIED';
 
 export interface VaultToken {
@@ -64,15 +66,20 @@ export interface VaultItem {
   state: VaultState;
   tokens: VaultToken[];
   targetGroup: { id: number; fullPath: string } | null;
+  /** MANUAL = indicado pelo operador (não há grupo raiz com o mesmo nome da aplicação). */
+  targetSource?: 'AUTO' | 'MANUAL';
   checks: { pid: VarCheck; devops: VarCheck };
   action: VaultAction | null;
+  /** Quando este cofre foi inspecionado no GitLab (varredura ou renovação do item). */
+  checkedAt?: string;
   /** Detalhe do que seria feito (dry-run). Nunca contém valores de token. */
   plan: null | {
     tokenName: string;
     scopes: string[];
     accessLevel: number;
     expiresAt: string;
-    revokeTokenId: number | null;
+    /** Tokens revogados só depois de o novo estar gravado e validado. */
+    revokeTokenIds: number[];
     vars: VaultPlanVar[];
   };
   /** A ação existe só porque a renovação foi forçada (o cofre estaria sem ação). */
@@ -126,6 +133,7 @@ export interface ClassifyInput {
   /** Tokens ATIVOS devolvidos pelo GitLab. */
   tokens: VaultToken[];
   targetGroup: { id: number; fullPath: string } | null;
+  targetSource?: VaultItem['targetSource'];
   checks: { pid: VarCheck; devops: VarCheck };
   /** Renovação forçada: rotaciona mesmo o cofre que está OK (ex.: suspeita de vazamento). */
   force?: boolean;
@@ -149,7 +157,8 @@ export function classifyVault(i: ClassifyInput): VaultItem {
   else state = 'OK';
 
   let action: VaultAction | null = null;
-  if (i.targetGroup && live.length <= 1 && !['OK', 'UNVERIFIED'].includes(state)) {
+  if (i.targetGroup && live.length > 1) action = 'REPLACE_ALL';
+  else if (i.targetGroup && live.length <= 1 && !['OK', 'UNVERIFIED'].includes(state)) {
     const needsNewToken = live.length === 0 || state === 'EXPIRING' || i.checks.devops === 'MISSING' || i.checks.devops === 'MISMATCH';
     action = needsNewToken ? (live.length === 1 ? 'ROTATE' : 'CREATE') : 'WRITE_VARS';
   }
@@ -160,17 +169,20 @@ export function classifyVault(i: ClassifyInput): VaultItem {
 
   let plan: VaultItem['plan'] = null;
   if (action) {
-    const cur = live[0] ?? null;
+    const replaceAll = action === 'REPLACE_ALL';
+    // Na substituição não há "o token atual" para copiar o perfil: usa o padrão configurado.
+    const cur = replaceAll ? null : (live[0] ?? null);
     const vars: VaultPlanVar[] = [];
     if (action !== 'WRITE_VARS') vars.push({ key: tokenVarName(i.env), op: i.checks.devops === 'MISSING' ? 'CREATE' : 'UPDATE' });
     if (i.checks.pid !== 'OK') vars.push({ key: pidVarName(i.env), op: i.checks.pid === 'MISSING' ? 'CREATE' : 'UPDATE' });
     plan = {
-      tokenName: nextTokenName(cur?.name ?? all[0]?.name ?? null, i.env, i.app, i.now),
+      tokenName: nextTokenName(replaceAll ? null : (cur?.name ?? all[0]?.name ?? null), i.env, i.app, i.now),
       // Rotação preserva o perfil do token atual (escopos/papel); criação usa o padrão configurado.
       scopes: cur ? cur.scopes : i.config.scopes,
       accessLevel: cur?.accessLevel ?? i.config.accessLevel,
       expiresAt: newExpiry(i.now, i.config.lifetimeDays),
-      revokeTokenId: action === 'ROTATE' ? cur!.id : null,
+      // Substituição revoga todos os ativos (inclusive os vencidos que o GitLab ainda lista).
+      revokeTokenIds: replaceAll ? all.map((t) => t.id) : action === 'ROTATE' ? [cur!.id] : [],
       vars,
     };
   }
@@ -184,6 +196,7 @@ export function classifyVault(i: ClassifyInput): VaultItem {
     state,
     tokens: i.tokens,
     targetGroup: i.targetGroup,
+    ...(i.targetGroup && i.targetSource && { targetSource: i.targetSource }),
     checks: i.checks,
     action: i.blockedReason ? null : action,
     ...(forced && !i.blockedReason && { forced: true }),
@@ -207,7 +220,24 @@ export const ACTION_LABEL: Record<VaultAction, string> = {
   CREATE: 'Criar token e variáveis',
   ROTATE: 'Rotacionar token e atualizar variável',
   WRITE_VARS: 'Gravar variáveis',
+  REPLACE_ALL: 'Revogar todos os tokens e gerar um novo',
 };
+
+/** Ações que entram na seleção em lote. REPLACE_ALL revoga tokens que podem ter outro uso: só item a item. */
+export const isBulkAction = (a: VaultAction | null) => a !== null && a !== 'REPLACE_ALL';
+
+/** Ids a revogar, aceitando varreduras gravadas antes de `revokeTokenIds` existir. */
+export function revokeIdsOf(plan: VaultItem['plan']): number[] {
+  if (!plan) return [];
+  const legacy = (plan as { revokeTokenId?: number | null }).revokeTokenId;
+  return plan.revokeTokenIds ?? (legacy != null ? [legacy] : []);
+}
+
+/** Sugestão de busca do grupo de destino: a sigla é o primeiro trecho do nome da aplicação (`areacorp-jks` → `areacorp`). */
+export const targetSearchHint = (app: string) => app.split(/[-_.]/).find(Boolean) ?? app;
+
+/** Chave da indicação manual de destino (por aplicação: vale para todos os ambientes). */
+export const targetKey = (app: string) => app.toLowerCase();
 export const BLOCKED_LABEL = {
   VAR_SCOPE: 'A variável existente tem escopo de ambiente diferente de `*`; ajuste manualmente.',
   VAR_HIDDEN: 'A variável existente é oculta e não pode ser conferida.',
